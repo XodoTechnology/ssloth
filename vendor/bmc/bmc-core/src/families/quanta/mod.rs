@@ -42,8 +42,10 @@ fn tls(host: &str) -> std::io::Result<SslStream<TcpStream>> {
     b.set_cipher_list(CIPHERS).map_err(oerr)?;
     b.set_min_proto_version(Some(SslVersion::TLS1)).map_err(oerr)?;
     b.set_options(SslOptions::ALLOW_UNSAFE_LEGACY_RENEGOTIATION);
-    let tcp = crate::net::connect(host, 443, None)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(6))).ok();
+    // Explicit deadline: None falls through to the OS default (~2 min of SYN
+    // retries), which stalls the whole detection chain on a lossy link.
+    let tcp = crate::net::connect(host, 443, Some(Duration::from_secs(10)))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
     b.build()
         .configure()
         .map_err(oerr)?
@@ -55,16 +57,43 @@ fn tls(host: &str) -> std::io::Result<SslStream<TcpStream>> {
         .map_err(oerr)
 }
 
-fn https(host: &str, request: &str) -> std::io::Result<(String, String)> {
+fn https_once(host: &str, request: &str) -> std::io::Result<(String, String)> {
     let mut s = tls(host)?;
     s.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).ok();
+    // A read that dies before a single byte arrived is a transport failure —
+    // report it so the caller retries. A truncated body keeps the old
+    // tolerant behaviour: callers parse what they can.
+    if let Err(e) = s.read_to_end(&mut raw) {
+        if raw.is_empty() {
+            return Err(e);
+        }
+    }
     let text = String::from_utf8_lossy(&raw).into_owned();
     match text.find("\r\n\r\n") {
         Some(i) => Ok((text[..i].to_string(), text[i + 4..].to_string())),
         None => Ok((text, String::new())),
     }
+}
+
+/// These BMCs live on 2009 firmware: over anything slower than a LAN link a
+/// single stalled TLS handshake or reset used to fail the whole probe (and
+/// misdetect the host as ATEN). Transport errors get a few fresh attempts —
+/// a new flow usually passes stateful middleboxes that killed the last one.
+/// Application-level answers (login rejections, BMC error pages) are not
+/// retried: they are definitive.
+fn https(host: &str, request: &str) -> std::io::Result<(String, String)> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        match https_once(host, request) {
+            Ok(r) => return Ok(r),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
 }
 
 /// Detect an AMI MegaRAC / Quanta BMC without authenticating: the GoAhead-Webs
