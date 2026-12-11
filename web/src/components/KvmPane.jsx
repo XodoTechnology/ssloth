@@ -298,7 +298,7 @@ export default function KvmPane({ tab, pane, active, focused, onFocus, onPaneSta
       {st.status !== 'ready' && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-ink-950 text-zinc-400">
           <p className="text-sm">{st.status === 'error' ? 'connection failed' : st.status === 'closed' ? 'console closed' : 'connecting…'}</p>
-          {stages.length > 0 ? (
+          {stages.length > 0 && (
             <div className="flex flex-col gap-0.5 text-left">
               {stages.map((s, i) => (
                 <p key={i} className={`text-xs font-mono ${i === stages.length - 1 ? 'text-zinc-400' : 'text-zinc-600'}`}>
@@ -306,8 +306,9 @@ export default function KvmPane({ tab, pane, active, focused, onFocus, onPaneSta
                 </p>
               ))}
             </div>
-          ) : (
-            st.statusMsg && <p className="text-xs text-zinc-600 max-w-md text-center">{st.statusMsg}</p>
+          )}
+          {st.statusMsg && (st.status !== 'connecting' || !stages.length) && (
+            <p className={`text-xs max-w-md text-center ${st.status === 'error' ? 'text-red-400/90' : 'text-zinc-600'}`}>{st.statusMsg}</p>
           )}
           {(st.status === 'error' || st.status === 'closed') && (
             <button className="btn-primary mt-2" onClick={() => { intentionalRef.current = false; open(); }}>Reconnect</button>

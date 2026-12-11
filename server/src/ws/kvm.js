@@ -400,6 +400,7 @@ function handleKvmWs(ws, req, user) {
         // Connect failures are terminal — the console never adopted, so
         // free the session (and its route holder) instead of leaking it.
         fan({ type: 'status', state: 'error', message: body });
+        console.error(`[ssloth] kvm connect failed (${spec.label}): ${body}`);
         killSession(s);
       } else if (kind === 'ended') {
         fan({ type: 'status', state: 'closed', message: 'console ended' });
