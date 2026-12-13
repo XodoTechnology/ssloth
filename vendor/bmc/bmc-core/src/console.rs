@@ -236,13 +236,17 @@ pub fn trackers() -> (Arc<latency::Tracker>, Arc<latency::Tracker>, Arc<latency:
 /// token, run the video handshake on :7578, and feed decoded AST2300 frames into a
 /// shared decoder that the GUI renders, and drives keyboard/mouse over IVTP HID.
 fn quanta_connect(host: &str, user: &str, pass: &str, progress: &Arc<Mutex<String>>,
-                  vendor: families::Vendor)
+                  vendor: families::Vendor, td: &mut Teardown)
     -> Result<ConnectOk, String>
 {
     let say = |m: &str| { *progress.lock().unwrap() = m.to_string(); };
     say("Quanta: fetching KVM launch token…");
     let launch = crate::families::quanta::fetch_kvm_launch(host, user, pass)
         .map_err(|e| format!("launch: {e}"))?;
+    // The AMI web session holds a slot in the BMC's small WEBSES pool until
+    // logout.asp or the firmware timeout; release it however this connect ends.
+    let (h, ck) = (host.to_string(), launch.web_cookie.clone());
+    td.push_as("web session", move || { crate::families::quanta::logout(&h, &ck); Vec::new() });
     say("Quanta: IVTP video handshake…");
     let conn = crate::families::quanta::kvm::connect(host, &launch.web_cookie, launch.kvm_token.as_bytes())
         .map_err(|e| format!("handshake: {e}"))?;
@@ -1239,7 +1243,7 @@ fn connect_family(a: &Attempt, td: &mut Teardown) -> Result<ConnectOk, String> {
         // Detection cannot see an OEM brand without logging in; the
         // inventory, which the probe filled in, already knows it.
         Family::Quanta => return quanta_connect(host, user, pass, progress,
-                                                a.known.unwrap_or(vendor)),
+                                                a.known.unwrap_or(vendor), td),
         Family::Spx => return spx_connect(host, user, pass, progress,
                                           a.known.unwrap_or(vendor), td),
         Family::Avocent | Family::Idrac8 | Family::Cimc =>

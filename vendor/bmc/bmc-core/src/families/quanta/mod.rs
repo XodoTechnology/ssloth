@@ -146,7 +146,22 @@ pub fn login(host: &str, user: &str, pass: &str) -> std::io::Result<AmiSession> 
             .unwrap_or_else(|| reason.to_string());
         return Ok(AmiSession { host: host.to_string(), cookie });
     }
-    Err(oerr_s("AMI login: unexpected create.asp response".into()))
+    // Keep what the BMC actually said: a session-limit or error page looks
+    // nothing like the WEB_SESSION struct and the bare message hides why.
+    let head = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail = if head.is_empty() { "empty body".to_string() } else { head.chars().take(140).collect() };
+    Err(oerr_s(format!("AMI login: unexpected create.asp response: {detail}")))
+}
+
+/// End an AMI web session. These 2009 BMCs keep a small WEBSES pool and only
+/// `logout.asp` frees a slot — an idle session otherwise sits until the
+/// firmware's own timeout, which a retry storm outruns. Fire-and-forget: a
+/// failed logout costs nothing the timeout would not reclaim anyway.
+pub fn logout(host: &str, cookie: &str) {
+    let req = format!(
+        "GET /rpc/WEBSES/logout.asp HTTP/1.0\r\nHost: {host}\r\nCookie: SessionCookie={cookie}; test=1\r\nConnection: close\r\n\r\n"
+    );
+    let _ = https_once(host, &req);
 }
 
 fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
@@ -206,7 +221,16 @@ pub fn fetch_kvm_launch(host: &str, user: &str, pass: &str) -> std::io::Result<K
         "GET /Java/jviewer.jnlp?EXTRNIP={host}&JNLPSTR=JViewer HTTP/1.0\r\nHost: {host}\r\nCookie: SessionCookie={}; test=1\r\nConnection: close\r\n\r\n",
         sess.cookie
     );
-    let (_h, body) = https(host, &req)?;
+    let out = https(host, &req).and_then(|(_h, body)| parse_jnlp(&body, &sess.cookie));
+    // A session that never reaches the console still holds a WEBSES slot;
+    // release it rather than leaving it for the firmware timeout.
+    if out.is_err() {
+        logout(host, &sess.cookie);
+    }
+    out
+}
+
+fn parse_jnlp(body: &str, session_cookie: &str) -> std::io::Result<KvmLaunch> {
     let args: Vec<&str> = body.split("<argument>")
         .skip(1)
         .filter_map(|s| s.split("</argument>").next())
@@ -216,7 +240,7 @@ pub fn fetch_kvm_launch(host: &str, user: &str, pass: &str) -> std::io::Result<K
     };
     let kvm_token = val("-kvmtoken")
         .ok_or_else(|| oerr_s("JNLP has no -kvmtoken (BMC returned a tokenless launch)".into()))?;
-    let web_cookie = val("-webcookie").unwrap_or(sess.cookie.clone());
+    let web_cookie = val("-webcookie").unwrap_or_else(|| session_cookie.to_string());
     let kvm_port = val("-kvmport").and_then(|s| s.trim().parse().ok()).unwrap_or(KVM_PORT);
     let cd_port = val("-cdport").and_then(|s| s.trim().parse().ok()).unwrap_or(VMEDIA_PORT);
     Ok(KvmLaunch { kvm_token, web_cookie, kvm_port, cd_port })
