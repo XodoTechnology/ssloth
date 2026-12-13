@@ -288,7 +288,6 @@ export default function KvmPane({ tab, pane, active, focused, onFocus, onPaneSta
       <canvas
         ref={canvasRef}
         className="max-w-full max-h-full"
-        style={{ visibility: st.status === 'ready' ? 'visible' : 'hidden' }}
         onMouseMove={(e) => pointer(e, e.buttons)}
         onMouseDown={(e) => pointer(e, e.buttons | (1 << e.button === 1 ? 0 : e.button))}
         onMouseUp={(e) => pointer(e, e.buttons)}
