@@ -23,7 +23,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { audit } = require('../db');
+const { db, audit } = require('../db');
 const { resolveConnectSpec } = require('../ssh/manager');
 const { DATA_DIR } = require('../config');
 const { assertPublicHost } = require('../notify');
@@ -61,6 +61,9 @@ function killSession(s) {
     try { send(v.ws, { type: 'status', state: 'closed', message: 'console ended' }); v.ws.close(); } catch {}
   }
   s.viewers?.clear();
+  // Share links pointing at this console die with it — same rule as SSH
+  // destroySession; otherwise they'd resolve to a dead session until TTL.
+  try { db.prepare('DELETE FROM shares WHERE session_id = ?').run(s.id); } catch {}
   try {
     s.bmc.close();
   } catch {}
@@ -441,4 +444,13 @@ function closeKvmViewersByShare(shareId) {
   }
 }
 
-module.exports = { handleKvmWs, kvmSession, attachKvmViewer, closeKvmViewersByShare };
+// Tear down every live console a user owns — mirrors manager's
+// destroyUserSessions for SSH sessions, called on logout, password
+// change/reset and account deletion so no BMC channel outlives its auth.
+function killUserSessions(userId) {
+  for (const s of [...sessions.values()]) {
+    if (s.userId === userId) killSession(s);
+  }
+}
+
+module.exports = { handleKvmWs, kvmSession, attachKvmViewer, closeKvmViewersByShare, killUserSessions };

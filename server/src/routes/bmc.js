@@ -46,8 +46,13 @@ router.get('/power/:id', async (req, res) => {
   if (!h) return res.status(404).json({ error: 'not found' });
   if (!bmc) return res.status(503).json({ error: 'bmc addon unavailable' });
   const holder = `power-${req.user.id}-${h.id}-${Date.now()}`;
-  const spec = resolveConnectSpec(req.user.id, { hostId: h.id });
+  // resolveConnectSpec/applyRoutes throw synchronously (missing host or
+  // credential, bastion conflicts) — inside an async handler that becomes a
+  // rejected promise Express 4 never routes to the error middleware, so the
+  // request would hang. Everything that can throw stays inside the try.
+  let spec = null;
   try {
+    spec = resolveConnectSpec(req.user.id, { hostId: h.id });
     applyRoutes(resolveConnectSpec, req.user.id, spec, { id: holder });
     const on = await bmc.powerStatus({ host: spec.hostname, user: spec.username || '', pass: spec.password || '' });
     res.json({ power: on ? 'on' : 'off' });
@@ -55,7 +60,7 @@ router.get('/power/:id', async (req, res) => {
     // Unknown is a valid answer (non-IPMI BMC, unreachable) — not a 500.
     res.json({ power: null, error: String(e.message || e).slice(0, 200) });
   } finally {
-    try { releaseRoute(spec.hostname, holder); } catch {}
+    try { if (spec) releaseRoute(spec.hostname, holder); } catch {}
   }
 });
 
@@ -76,7 +81,7 @@ router.post('/bulk', async (req, res) => {
 
   // Ownership/scope check up front — a bulk call must not touch hosts the
   // user can't already see on the dashboard.
-  const q = db.prepare(`SELECT id, name, hostname FROM hosts WHERE id = ? AND protocol = 'bmc' AND (user_id = ? OR shared = 1)`);
+  const q = db.prepare(`SELECT id, name, hostname, user_id FROM hosts WHERE id = ? AND protocol = 'bmc' AND (user_id = ? OR shared = 1)`);
   const hosts = ids.map((id) => q.get(id, req.user.id)).filter(Boolean);
   if (!hosts.length) return res.status(404).json({ error: 'no matching BMC hosts' });
 
@@ -84,11 +89,17 @@ router.post('/bulk', async (req, res) => {
     const exclude = value ? 1 : 0;
     const upd = db.prepare('UPDATE hosts SET sensor_exclude = ? WHERE id = ?');
     const results = hosts.map((h) => {
+      // Shared hosts are read-only for non-owners — same rule PUT /hosts
+      // enforces for every other mutation. Flipping sensor_exclude on
+      // someone else's host would silently alter their monitoring.
+      if (h.user_id !== req.user.id) {
+        return { id: h.id, ok: false, message: 'shared host — only the owner can change monitoring' };
+      }
       upd.run(exclude, h.id);
       return { id: h.id, ok: true, message: exclude ? 'monitoring excluded' : 'monitoring included' };
     });
-    auditReq(req, 'bmc.bulk', `sensor_exclude=${exclude} ×${results.length}`);
-    return res.json({ ok: true, results });
+    auditReq(req, 'bmc.bulk', `sensor_exclude=${exclude} ×${results.filter((r) => r.ok).length}`);
+    return res.json({ ok: results.every((r) => r.ok), results });
   }
 
   if (!bmc) return res.status(503).json({ error: `bmc addon unavailable` });

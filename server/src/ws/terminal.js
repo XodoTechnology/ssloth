@@ -168,9 +168,13 @@ function handleTerminalWs(ws, req, user) {
           }
           try {
             const secret = JSON.parse(decryptSecret(cred.secret_enc));
+            // Same rule as resolveConnectSpec: a credential's username only
+            // fills an empty spec username — an explicit host/user wins.
+            const credUser = cred.username && !spec.username ? { username: cred.username } : {};
             if (cred.type === 'key' && secret.privateKey) {
               spec = {
                 ...spec,
+                ...credUser,
                 privateKey: secret.privateKey,
                 passphrase: secret.passphrase,
                 certificate: secret.certificate,
@@ -178,7 +182,7 @@ function handleTerminalWs(ws, req, user) {
                 authType: 'key',
               };
             } else if (secret.password) {
-              spec = { ...spec, password: secret.password, authType: 'password' };
+              spec = { ...spec, ...credUser, password: secret.password, authType: 'password' };
             } else {
               awaiting = 'auth';
               send({ type: 'auth_request', reason: 'that credential has no usable secret' });
@@ -336,7 +340,10 @@ function handleTerminalWs(ws, req, user) {
     }
     // Durable sessions run inside tmux on the remote host — the shell (and
     // everything in it) survives disconnects and server restarts.
-    const tmuxName = spec.durableName || (spec.durable ? `ssloth-${sess.id}` : null);
+    // durableName comes from the ssh_sessions table and is interpolated into
+    // a remote shell command — only the server-generated charset passes.
+    const durableName = spec.durableName && /^[A-Za-z0-9_-]+$/.test(spec.durableName) ? spec.durableName : null;
+    const tmuxName = durableName || (spec.durable ? `ssloth-${sess.id}` : null);
     if (tmuxName) sess.tmuxName = tmuxName;
     if (tmuxName && spec.hostId) {
       try {

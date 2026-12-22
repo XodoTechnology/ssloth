@@ -18,6 +18,8 @@ const path = require('path');
 let serverProc = null;
 let mainWindow = null;
 let serverUrl = null;
+let respawning = false;
+const MAX_RESPAWNS = 3;
 let checkForUpdates = () => {};
 
 function buildInfo() {
@@ -215,13 +217,52 @@ function startServer() {
     serverProc.on('exit', (code) => {
       if (!serverUrl) {
         reject(new Error(`server exited before startup (code ${code}) — see ${logFile}`));
+        return;
       }
+      // Died after startup — the window is now a dead app. Try to bring the
+      // server back and reload onto its new port; give up loudly if it
+      // keeps crashing. (During a respawn serverUrl is null, so a crash
+      // there takes the reject branch above and the retry loop continues.)
+      respawnServer().catch(() => {});
     });
 
     setTimeout(() => {
-      if (!serverUrl) reject(new Error(`server startup timed out — see ${logFile}`));
+      if (!serverUrl) {
+        // Don't leak the half-started process — during respawn a duplicate
+        // would keep running on its own port after we move on.
+        try { serverProc?.kill(); } catch {}
+        reject(new Error(`server startup timed out — see ${logFile}`));
+      }
     }, 20000);
   });
+}
+
+// The renderer is useless without its server — on a post-startup crash,
+// respawn it (fresh random port) and reload the window. Bounded attempts so
+// a crash-looping server doesn't spin forever; live sessions are lost with
+// the old process either way.
+async function respawnServer() {
+  if (respawning) return;
+  respawning = true;
+  try {
+    for (let attempt = 1; attempt <= MAX_RESPAWNS; attempt++) {
+      try {
+        serverUrl = null;
+        const url = await startServer();
+        serverUrl = url;
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(url);
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      }
+    }
+    dialog.showErrorBox(
+      'ssloth server stopped',
+      'The background server keeps crashing — see server.log in the app data folder, then restart ssloth.'
+    );
+  } finally {
+    respawning = false;
+  }
 }
 
 function createWindow(url) {

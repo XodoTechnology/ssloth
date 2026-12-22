@@ -90,12 +90,13 @@ function fail(res, msg) {
 }
 
 // Returns the local username for verified claims, or null when unmappable.
+// The IdP's case is preserved: lowercasing would collapse distinct IdP
+// identities ('Admin' vs 'admin') onto a single local account.
 function mapUsername(payload) {
-  let name = String(payload[USERNAME_CLAIM] || '');
+  let name = String(payload[USERNAME_CLAIM] || '').trim();
   if (!USERNAME_RE.test(name) && payload.email) {
-    name = String(payload.email).split('@')[0];
+    name = String(payload.email).split('@')[0].trim();
   }
-  name = name.toLowerCase();
   return USERNAME_RE.test(name) ? name : null;
 }
 
@@ -147,12 +148,25 @@ async function finishLogin(req, res, { db, createSession, audit, hashPassword, D
   const username = mapUsername(payload);
   if (!username) return fail(res, 'no usable username claim from identity provider');
 
-  let user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE').get(username);
+  // users.username is UNIQUE COLLATE NOCASE, so plain '=' is already
+  // case-insensitive — an IdP identity 'Admin' would silently match local
+  // 'admin'. Compare binary: OIDC links to an account only on exact case.
+  let user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE BINARY').get(username);
   if (!user) {
     if (!AUTO_PROVISION) return fail(res, `no local account for '${username}' — ask an admin to create it`);
-    const info = db
-      .prepare('INSERT INTO users (username, password_hash, is_admin, role) VALUES (?, ?, 0, ?)')
-      .run(username, await hashPassword(crypto.randomBytes(24).toString('base64url')), 'user');
+    let info;
+    try {
+      info = db
+        .prepare('INSERT INTO users (username, password_hash, is_admin, role) VALUES (?, ?, 0, ?)')
+        .run(username, await hashPassword(crypto.randomBytes(24).toString('base64url')), 'user');
+    } catch (e) {
+      // The NOCASE unique index still rejects case variants of existing
+      // names — surface that as a login failure, not a 500.
+      if (/constraint/i.test(e.message)) {
+        return fail(res, `'${username}' conflicts with an existing account name — ask an admin`);
+      }
+      throw e;
+    }
     user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
     audit({ id: user.id, username: user.username }, 'auth.oidc_provisioned', `SSO account '${username}' created`, req);
   }

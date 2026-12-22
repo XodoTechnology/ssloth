@@ -21,7 +21,12 @@ async function checkHost(host) {
   let status = 'ok';
   try {
     const r = await scanHostKey(host.hostname, host.port || 22);
-    if (r.fingerprint !== trusted.fingerprint) {
+    // scanHostKey resolves {ok:false} on timeout/refusal — it never rejects.
+    // Without this check an unreachable host compares undefined !==
+    // fingerprint and gets flagged 'changed' every sweep.
+    if (!r.ok) {
+      status = 'unreachable';
+    } else if (r.fingerprint !== trusted.fingerprint) {
       status = 'changed';
       audit({ id: host.user_id, username: 'monitor' }, 'hostkey.changed',
         `${host.hostname}:${host.port || 22} expected ${trusted.fingerprint.slice(0, 24)}…, got ${r.fingerprint.slice(0, 24)}…`, null);

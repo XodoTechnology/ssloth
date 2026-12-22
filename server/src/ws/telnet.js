@@ -8,6 +8,10 @@ const net = require('net');
 const { db, audit } = require('../db');
 
 const IAC = 0xff, DONT = 0xfe, DO = 0xfd, WONT = 0xfc, WILL = 0xfb, SB = 0xfa, SE = 0xf0;
+// A split IAC/subnegotiation sequence is only ever a few bytes in flight —
+// anything bigger means the peer never sent IAC SE. Cap the carry-over so a
+// hostile endpoint can't grow server memory without bound.
+const IAC_CARRY_MAX = 8192;
 
 // Strip telnet IAC sequences from a chunk; writes refusal replies to sock.
 // Returns the payload bytes for the terminal. Handles sequences split
@@ -15,7 +19,13 @@ const IAC = 0xff, DONT = 0xfe, DO = 0xfd, WONT = 0xfc, WILL = 0xfb, SB = 0xfa, S
 function filterIac(st, chunk, sock) {
   const replies = [];
   const out = [];
-  const b = st.carry ? Buffer.concat([st.carry, chunk]) : chunk;
+  let b = chunk;
+  if (st.carry) {
+    const joined = Buffer.concat([st.carry, chunk]);
+    // Over the cap: drop the runaway sequence (its bytes were IAC payload
+    // anyway) and filter this chunk on its own.
+    if (joined.length <= IAC_CARRY_MAX) b = joined;
+  }
   st.carry = null;
   let i = 0;
   for (; i < b.length; i++) {

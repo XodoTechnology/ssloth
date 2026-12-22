@@ -8,6 +8,11 @@ const { verifyPassword } = require('../crypto');
 
 const SHARE_AUTH_TIMEOUT_MS = 60_000;
 const SHARE_AUTH_MAX_ATTEMPTS = 5;
+// Each verify is a ~32MB scrypt — cap in-flight verifications across all
+// share sockets so a token holder can't turn password guessing into a
+// memory/CPU exhaustion attack.
+const SHARE_AUTH_MAX_PARALLEL = 8;
+let shareAuthInFlight = 0;
 
 // Share events belong to the link's owner — attribute them so they show in
 // the owner's audit log and forward to their webhooks.
@@ -57,6 +62,13 @@ function handleShareWs(ws, req, token) {
       }
       if (m?.type !== 'share_auth') return;
       attempts++;
+      // Legit clients need at most MAX_ATTEMPTS messages; past twice that
+      // is guessing at scale. Shed load outright when scrypt is saturated.
+      if (attempts > SHARE_AUTH_MAX_ATTEMPTS * 2 || shareAuthInFlight >= SHARE_AUTH_MAX_PARALLEL) {
+        send({ type: 'status', state: 'error', message: 'too many attempts' });
+        return ws.close();
+      }
+      shareAuthInFlight++;
       verifyPassword(String(m.password || ''), share.password_hash)
         .then((ok) => {
           if (!ok) {
@@ -71,7 +83,8 @@ function handleShareWs(ws, req, token) {
           audit(shareOwner(share), 'share.password_ok', `'${share.label}'`, req);
           proceed();
         })
-        .catch(() => send({ type: 'share_auth_required', error: 'verification failed' }));
+        .catch(() => send({ type: 'share_auth_required', error: 'verification failed' }))
+        .finally(() => { shareAuthInFlight--; });
     });
     return;
   }

@@ -242,6 +242,10 @@ export default function KvmPane({ tab, pane, active, focused, onFocus, onPaneSta
     if (stateRef.current.status !== 'ready') return;
     const u = hidFor(e.code);
     if (u === null) return;
+    // Keystrokes aimed at form controls inside the pane's overlays (mount
+    // URL, paste box, buttons) belong to the control, not the console.
+    // Keyups still fall through so a held HID key can't stick on the BMC.
+    if (down && e.target !== e.currentTarget) return;
     if (down && e.repeat && heldRef.current.has(u)) { sendJson({ type: 'key', usage: u, down: true, repeat: true }); e.preventDefault(); return; }
     if (down) { if (heldRef.current.has(u)) return; heldRef.current.add(u); }
     else if (!heldRef.current.delete(u)) return;

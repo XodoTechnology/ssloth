@@ -15,6 +15,10 @@ const { resolveConnectSpec, establishConn } = require('./manager');
 const { notify } = require('../notify');
 
 const MAX_RUN_OUTPUT = 256 * 1024;
+// Each run holds a full SSH connection plus exec channels — cap concurrent
+// runs so REST triggers, API tokens and cron can't pile up unbounded
+// sessions against the server or the fleet.
+const MAX_CONCURRENT_RUNS = 8;
 const running = new Map(); // runId -> { stop() }
 
 // cron: '* * * * *' — supports '*', lists '1,3', ranges '1-5', steps '*/5'
@@ -88,6 +92,9 @@ function nextCron(expr, from = Date.now()) {
 // returns { runId, done } — `done` resolves with {runId, status, output}.
 // onStep(i, status, code) is optional progress reporting.
 function runPlaybookDetached(userId, pbRow, hostRow, trigger, onStep) {
+  if (running.size >= MAX_CONCURRENT_RUNS) {
+    return { runId: null, busy: true, done: Promise.resolve({ runId: null, status: 'skipped' }) };
+  }
   const steps = (JSON.parse(pbRow.steps || '[]') || [])
     .filter((s) => s && typeof s.command === 'string' && s.command.trim())
     .slice(0, 100);
@@ -193,7 +200,12 @@ const tick = () => {
       .run(next ? Math.floor(next / 1000) : null, pb.id);
     const hostRow = db.prepare('SELECT * FROM hosts WHERE id = ?').get(pb.schedule_host_id);
     if (!hostRow) continue;
-    runPlaybookDetached(pb.user_id, pb, hostRow, 'schedule').catch(() => {});
+    try {
+      // Returns {runId, done} — .catch lives on `done`, and runPlaybookDetached
+      // itself can throw synchronously (corrupt steps JSON, db error), which
+      // inside setInterval would hit uncaughtException and exit the process.
+      runPlaybookDetached(pb.user_id, pb, hostRow, 'schedule').done.catch(() => {});
+    } catch {}
   }
 };
 

@@ -173,6 +173,11 @@ function tryConnect(userId, spec, opts = {}) {
     let presented = null;
     const conn = new Client();
     let settled = false;
+    // Agent forwarding: a VaultAgent serving this host's stored keys so
+    // remote processes (git, nested ssh) can sign without seeing keys.
+    // Built once — parseKey on a passphrase-protected key runs the KDF, so
+    // the old double call paid that cost twice per connect.
+    const agent = spec.agentForward && spec.privateKey ? agentForSpec(spec) : null;
 
     const fail = (code, message, extra = {}) => {
       if (settled) return;
@@ -233,11 +238,7 @@ function tryConnect(userId, spec, opts = {}) {
         readyTimeout: 20000,
         keepaliveInterval: (spec.keepalive ?? 15) * 1000,
         keepaliveCountMax: 3,
-        // Agent forwarding: a VaultAgent serving this host's stored keys so
-        // remote processes (git, nested ssh) can sign without seeing keys.
-        ...(spec.agentForward && spec.privateKey
-          ? { agent: agentForSpec(spec) || undefined, agentForward: !!agentForSpec(spec) }
-          : {}),
+        ...(agent ? { agent, agentForward: true } : {}),
         // Certificate auth: ssh2 has no cert option — wrap the parsed key so
         // the cert blob is offered instead of the raw public key while the
         // real private key still signs. Needs the authHandler to inject the
@@ -542,13 +543,17 @@ function destroySession(sessionId) {
   try { db.prepare('DELETE FROM shares WHERE session_id = ?').run(sessionId); } catch {}
   // Durable sessions: the tmux session lives on the remote host — kill it and
   // drop the registry row so it can't be resurrected after an explicit close.
+  // The name is interpolated into a remote shell command, so only the
+  // server-generated charset is allowed through.
   if (s.tmuxName) {
     try { db.prepare('DELETE FROM ssh_sessions WHERE session_id = ?').run(sessionId); } catch {}
-    try {
-      if (s.conn && !s.conn._sock?.destroyed) {
-        s.conn.exec(`tmux kill-session -t ${s.tmuxName}`, () => {});
-      }
-    } catch {}
+    if (/^[A-Za-z0-9_-]+$/.test(s.tmuxName)) {
+      try {
+        if (s.conn && !s.conn._sock?.destroyed) {
+          s.conn.exec(`tmux kill-session -t ${s.tmuxName}`, () => {});
+        }
+      } catch {}
+    }
   }
   try { s.conn.end(); } catch {}
 }
@@ -559,6 +564,13 @@ function destroyUserSessions(userId) {
   for (const s of [...sessions.values()]) {
     if (s.userId === userId) destroySession(s.id);
   }
+  // KVM consoles live in a separate registry (ws/kvm requires this module,
+  // so it's required lazily here to avoid a load-time cycle). Without this,
+  // an admin reset or account deletion would leave BMC consoles — and their
+  // bastion tunnels — alive.
+  try {
+    require('../ws/kvm').killUserSessions?.(userId);
+  } catch {}
 }
 
 // Flush a session's cast recorder and mark the recordings row complete.

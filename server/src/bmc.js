@@ -7,6 +7,7 @@
 
 const path = require('path');
 const crypto = require('crypto');
+const { db } = require('./db');
 
 let bmc = null;
 let bmcError = null;
@@ -69,19 +70,28 @@ function chainSig(routes) {
 // Map a resolved ssloth bastion chain onto bmc RouteSpec hops (dial order:
 // outermost first). Optional fields must be undefined, not null — napi
 // rejects Null where the Rust side declares Option<String>.
-function chainToRoutes(hops) {
-  return hops.map((h) => ({
-    name: h.label || `${h.hostname}:${h.port}`,
-    kind: 'ssh',
-    host: h.hostname,
-    port: h.port || 22,
-    user: h.username || '',
-    auth: h.privateKey ? 'key' : h.password ? 'password' : 'agent',
-    keyFile: h.__keyFile || undefined,
-    secret: h.password || h.passphrase || undefined,
-    hostKey: undefined,
-    via: undefined,
-  }));
+// hostKey carries the connecting user's pinned SHA256 fingerprint from the
+// hostkeys table: without it the addon has no prompter and any hop whose key
+// isn't already pinned dies with a "run bmc-kvm route test" error pointing
+// at a CLI ssloth doesn't ship.
+function chainToRoutes(hops, userId) {
+  const keyFor = db.prepare('SELECT fingerprint FROM hostkeys WHERE user_id = ? AND hostname = ? AND port = ?');
+  return hops.map((h) => {
+    const port = h.port || 22;
+    const stored = userId != null ? keyFor.get(userId, h.hostname, port) : null;
+    return {
+      name: h.label || `${h.hostname}:${port}`,
+      kind: 'ssh',
+      host: h.hostname,
+      port,
+      user: h.username || '',
+      auth: h.privateKey ? 'key' : h.password ? 'password' : 'agent',
+      keyFile: h.__keyFile || undefined,
+      secret: h.password || h.passphrase || undefined,
+      hostKey: stored?.fingerprint || undefined,
+      via: undefined,
+    };
+  });
 }
 
 // Resolve + install the bastion chain for a spec into the addon's route
@@ -102,7 +112,7 @@ function applyRoutes(resolveConnectSpec, userId, spec, holder) {
     cursor = hop;
   }
   hops.reverse();
-  const routes = chainToRoutes(hops);
+  const routes = chainToRoutes(hops, userId);
   const key = addrKey(spec.hostname);
   const sig = chainSig(routes);
   const holderId = holder && holder.id != null ? String(holder.id) : null;

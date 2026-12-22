@@ -131,8 +131,9 @@ router.post('/:id/run', (req, res) => {
   const host = db.prepare('SELECT * FROM hosts WHERE id = ? AND (user_id = ? OR shared = 1)').get(hostId, req.user.id);
   if (!host) return res.status(404).json({ error: 'host not found' });
   if (host.protocol && host.protocol !== 'ssh') return res.status(400).json({ error: 'host is not SSH' });
+  const { runId, busy } = runPlaybookDetached(req.user.id, pb, host, 'manual');
+  if (busy) return res.status(429).json({ error: 'too many playbook runs in progress — try again shortly' });
   auditReq(req, 'playbook.run_triggered', `${pb.name} on ${host.name || host.hostname}`);
-  const { runId } = runPlaybookDetached(req.user.id, pb, host, 'manual');
   res.json({ run_id: runId });
 });
 
